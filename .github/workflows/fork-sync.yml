@@ -1,0 +1,106 @@
+name: Sync with upstream
+
+on:
+  schedule:
+    # Daily at 04:17 UTC
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream and fork branches
+        run: |
+          git remote add upstream https://github.com/Supreeeme/xrizer.git
+          git fetch --prune upstream main
+          git fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'
+
+      - name: Merge upstream and PR branch
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          before="$(git rev-parse HEAD)"
+
+          merge_ref() {
+            local ref="$1"
+            local name="$2"
+            if git merge-base --is-ancestor "$ref" HEAD; then
+              echo "$name is already included."
+              return 0
+            fi
+            echo "Merging $name..."
+            if ! git merge --no-edit "$ref"; then
+              echo "::error::Merge conflict while merging $name"
+              git diff --name-only --diff-filter=U | tee conflicted.txt || true
+              git merge --abort || true
+              return 1
+            fi
+          }
+
+          merge_ref upstream/main "upstream/main"
+
+          if git show-ref --verify --quiet refs/remotes/origin/fix/input-action-binding-info; then
+            merge_ref origin/fix/input-action-binding-info "PR #429 branch"
+          fi
+
+          after="$(git rev-parse HEAD)"
+          if [ "$before" != "$after" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git log --oneline "$before..$after" > new-commits.txt
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push changes
+        if: steps.merge.outputs.changed == 'true'
+        run: git push origin main
+
+      - name: Add summary
+        if: always() && steps.merge.outputs.changed == 'true'
+        run: |
+          {
+            echo "### Upstream changes merged"
+            echo
+            echo '```'
+            cat new-commits.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report conflict
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          files="$(cat conflicted.txt 2>/dev/null || echo '(unknown)')"
+          body="$(printf 'The automatic sync with upstream failed. This usually means a merge conflict that needs to be resolved manually.\n\nConflicted files:\n```\n%s\n```\n\nWorkflow run: %s\n\nTo resolve locally:\n```bash\ngit fetch upstream main\ngit checkout main\ngit merge upstream/main\n# resolve conflicts, then\ngit push origin main\n```\n' "$files" "$RUN_URL")"
+          number="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search 'Upstream sync failed in:title' --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream sync failed: manual conflict resolution needed" --body "$body"
+          fi

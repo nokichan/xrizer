@@ -1,0 +1,114 @@
+name: Release custom build
+
+on:
+  push:
+    tags:
+      - "v*-custom.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (e.g. v0.6-custom.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set release metadata
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "SOURCE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libvulkan-dev libopenxr-dev libx11-xcb-dev curl wget git python3 zip
+          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
+          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
+          sudo apt-get update
+          sudo apt-get install -y shaderc
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build and test
+        env:
+          XRIZER_VERSION: ${{ env.TAG }}
+        run: |
+          cargo test
+          cargo xbuild --release --features static-openxr
+
+      - name: Vendor dependencies
+        run: |
+          cargo vendor --versioned-dirs > config.toml
+          mv config.toml vendor
+
+      - name: Package
+        run: |
+          mkdir -p dist/xrizer
+          cp -r -L target/release/bin dist/xrizer
+          mv dist/xrizer "dist/xrizer-$TAG"
+          (cd dist && zip -r "xrizer-$TAG.zip" "xrizer-$TAG")
+          zip -r dependencies.zip vendor
+
+      - name: Generate release notes
+        shell: bash
+        run: |
+          {
+            echo "Personal build of [xrizer](https://github.com/Supreeeme/xrizer) based on upstream \`main\` plus [PR #429](https://github.com/Supreeeme/xrizer/pull/429)."
+            echo
+            echo "- Source commit: \`$SOURCE_SHA\`"
+            echo "- Release tag: \`$TAG\`"
+            echo
+            echo "## Changes since upstream v0.6"
+            echo
+            echo '```'
+            if git rev-parse -q --verify refs/tags/v0.6 >/dev/null; then
+              git log --oneline v0.6..HEAD
+            else
+              git log --oneline -30
+            fi
+            echo '```'
+          } > release-notes.md
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: ${{ env.TAG }}
+          body_path: release-notes.md
+          files: |
+            dist/xrizer-${{ env.TAG }}.zip
+            dependencies.zip
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          make_latest: true
