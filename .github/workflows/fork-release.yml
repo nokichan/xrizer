@@ -4,10 +4,16 @@ on:
   push:
     tags:
       - "v*-custom.*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag to build and publish (e.g. v0.6-custom.2)"
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build and publish (e.g. v0.6-custom.1)"
+        description: "Existing tag to build and publish (e.g. v0.6-custom.2)"
         required: true
         type: string
 
@@ -28,6 +34,11 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
 
+      - name: Fetch upstream tags
+        run: |
+          git remote add upstream https://github.com/Supreeeme/xrizer.git
+          git fetch --tags upstream
+
       - name: Set release metadata
         shell: bash
         run: |
@@ -38,7 +49,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libvulkan-dev libopenxr-dev libx11-xcb-dev curl wget git python3 zip
+          sudo apt-get install -y cmake ninja-build clang libvulkan-dev libopenxr-dev libx11-xcb-dev curl wget git python3 zip jq
           wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
           sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
           sudo apt-get update
@@ -80,17 +91,18 @@ jobs:
       - name: Generate release notes
         shell: bash
         run: |
+          BASE="${TAG%%-custom.*}"
           {
             echo "Personal build of [xrizer](https://github.com/Supreeeme/xrizer) based on upstream \`main\` plus [PR #429](https://github.com/Supreeeme/xrizer/pull/429)."
             echo
             echo "- Source commit: \`$SOURCE_SHA\`"
             echo "- Release tag: \`$TAG\`"
             echo
-            echo "## Changes since upstream v0.6"
+            echo "## Changes since upstream \`$BASE\`"
             echo
             echo '```'
-            if git rev-parse -q --verify refs/tags/v0.6 >/dev/null; then
-              git log --oneline v0.6..HEAD
+            if git rev-parse -q --verify "refs/tags/$BASE" >/dev/null; then
+              git log --oneline "$BASE..HEAD"
             else
               git log --oneline -30
             fi
@@ -110,3 +122,30 @@ jobs:
           prerelease: false
           fail_on_unmatched_files: true
           make_latest: true
+
+      - name: Delete older custom releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          current_created=""
+          for _ in 1 2 3 4 5; do
+            if current_created="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json createdAt --jq '.createdAt' 2>/dev/null)"; then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$current_created" ]; then
+            echo "::error::Could not read the new release metadata"
+            exit 1
+          fi
+
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+            --json tagName,isDraft,createdAt \
+            | jq -r --arg current "$TAG" --arg created "$current_created" \
+              '.[] | select(.isDraft == false and .tagName != $current and .createdAt < $created) | .tagName' \
+            | while read -r old; do
+                echo "Deleting older release and tag: $old"
+                gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+              done

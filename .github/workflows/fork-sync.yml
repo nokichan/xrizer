@@ -5,6 +5,12 @@ on:
     # Daily at 04:17 UTC
     - cron: "17 4 * * *"
   workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Create a new release even if there are no upstream changes"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -17,6 +23,9 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      tag: ${{ steps.merge.outputs.tag }}
     steps:
       - name: Check out fork main
         uses: actions/checkout@v4
@@ -30,15 +39,17 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Fetch upstream and fork branches
+      - name: Fetch upstream and fork tags/branches
         run: |
           git remote add upstream https://github.com/Supreeeme/xrizer.git
-          git fetch --prune upstream main
-          git fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'
+          git fetch --prune --tags upstream main
+          git fetch --prune --tags origin '+refs/heads/*:refs/remotes/origin/*'
 
       - name: Merge upstream and PR branch
         id: merge
         shell: bash
+        env:
+          FORCE_RELEASE: ${{ inputs.force_release }}
         run: |
           set -euo pipefail
           before="$(git rev-parse HEAD)"
@@ -66,22 +77,51 @@ jobs:
           fi
 
           after="$(git rev-parse HEAD)"
-          if [ "$before" != "$after" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            git log --oneline "$before..$after" > new-commits.txt
-          else
+
+          if [ "$before" = "$after" ] && [ "${FORCE_RELEASE:-false}" != "true" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No upstream or PR changes."
+            exit 0
           fi
 
-      - name: Push changes
+          # Derive the next tag from the latest upstream tag reachable from
+          # upstream/main, e.g. v0.6 -> v0.6-custom.2.
+          if ! upstream_base="$(git describe --tags --abbrev=0 upstream/main 2>/dev/null)"; then
+            upstream_base="v0.0"
+          fi
+          upstream_base="${upstream_base%%-custom.*}"
+
+          latest_custom="$(git tag -l "${upstream_base}-custom.*" --sort=-v:refname | head -n 1)"
+          if [ -n "$latest_custom" ]; then
+            next="${latest_custom##*.}"
+            next=$((next + 1))
+          else
+            next=1
+          fi
+          tag="${upstream_base}-custom.${next}"
+
+          if [ "$before" != "$after" ]; then
+            git log --oneline "$before..$after" > new-commits.txt
+          else
+            echo "Forced release without upstream changes." > new-commits.txt
+          fi
+
+          git tag -a "$tag" -m "Custom build $tag"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Created tag $tag"
+
+      - name: Push main and tag atomically
         if: steps.merge.outputs.changed == 'true'
-        run: git push origin main
+        run: git push --atomic origin main "${{ steps.merge.outputs.tag }}"
 
       - name: Add summary
         if: always() && steps.merge.outputs.changed == 'true'
         run: |
           {
             echo "### Upstream changes merged"
+            echo
+            echo "New release tag: \`${{ steps.merge.outputs.tag }}\`"
             echo
             echo '```'
             cat new-commits.txt
@@ -104,3 +144,12 @@ jobs:
           else
             gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream sync failed: manual conflict resolution needed" --body "$body"
           fi
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true'
+    uses: ./.github/workflows/fork-release.yml
+    with:
+      tag: ${{ needs.sync.outputs.tag }}
+    permissions:
+      contents: write
